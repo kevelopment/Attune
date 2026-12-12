@@ -15,7 +15,7 @@ import (
 	"attune/internal/updater"
 )
 
-var appVersion = "0.0.21"
+var appVersion = "0.0.22"
 var updateEnabled = "false"
 
 type UpdateState struct {
