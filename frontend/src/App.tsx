@@ -679,8 +679,8 @@ export default function App() {
         moved++
         setMovingPaths(current => current.filter(p => p !== path))
       }
-      updateActivity(activityID, { status: 'success', current: moved, total: paths.length, detail: `Listed under ${label} after you eject ${target.name}` })
-      notify({ text: `${moved === 1 ? 'Book' : `${moved} books`} moved to ${label}. ${target.name} may update its library after you eject it.`, kind: 'success' })
+      updateActivity(activityID, { status: 'success', current: moved, total: paths.length, detail: `Saved to ${target.name} · appears under ${label} after you eject it` })
+      notify({ text: `${moved === 1 ? 'Book' : `${moved} books`} saved to ${target.name}. ${moved === 1 ? 'It appears' : 'They appear'} under ${label} after you eject it.`, kind: 'success' })
     } catch (e) {
       updateActivity(activityID, { status: 'error', current: moved, total: paths.length, detail: `${moved} of ${paths.length} moved · ${message(e)}` })
       notify({ text: message(e), kind: 'error' })
