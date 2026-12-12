@@ -17,9 +17,9 @@ if [ ! -x "third_party/kindling/darwin-$ARCH/kindling-cli" ]; then
 fi
 if [ ! -x "$GOBIN/wails3" ]; then
   if [ "$(go env GOOS)" = linux ]; then
-    go install -tags gtk3 github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
+    go install -tags gtk3 github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
   else
-    go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
+    go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
   fi
 fi
 MTP_ARCH=$ARCH

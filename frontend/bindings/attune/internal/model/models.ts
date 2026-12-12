@@ -410,6 +410,11 @@ export class DeviceBook {
      */
     "kindleShelf"?: string;
 
+    /**
+     * Protected marks DRM-encrypted files, which cannot be rewritten.
+     */
+    "protected"?: boolean;
+
     /** Creates a new DeviceBook instance. */
     constructor($$source: Partial<DeviceBook> = {}) {
         if (!("path" in $$source)) {
