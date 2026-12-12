@@ -166,7 +166,7 @@ func TestRunnerPassesLegacyAndMetadataArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"build", "--legacy-mobi", "--no-validate", "rewrite-metadata", "Edited Title", "Author One", "Author Two"} {
+	for _, want := range []string{"build", "--legacy-mobi", "--no-validate", "--doc-type\nebok", "rewrite-metadata", "Edited Title", "Author One", "Author Two"} {
 		if !strings.Contains(string(args), want) {
 			t.Fatalf("arguments missing %q: %s", want, args)
 		}
@@ -225,11 +225,38 @@ func TestBundledKindlingConvertsEPUB2AndEPUB3(t *testing.T) {
 			if e != nil {
 				t.Fatal(e)
 			}
-			for _, want := range []string{"Edited Title", "First Author", "Second Author"} {
+			for _, want := range []string{"Edited Title", "First Author", "Second Author", `exth[501].value = "EBOK"`} {
 				if !strings.Contains(string(dump), want) {
 					t.Fatalf("metadata dump does not contain %q: %s", want, dump)
 				}
 			}
 		})
 	}
+	t.Run("mark existing file as book", func(t *testing.T) {
+		dir := t.TempDir()
+		src := filepath.Join(dir, "input.epub")
+		plain := filepath.Join(dir, "plain.mobi")
+		marked := filepath.Join(dir, "marked.mobi")
+		writeEPUB(t, src, "3.0")
+		if _, e := r.run(context.Background(), "build", src, "-o", plain, "--legacy-mobi", "--no-validate"); e != nil {
+			t.Fatal(e)
+		}
+		if e := r.SetKindleShelf(context.Background(), plain, marked, "books"); e != nil {
+			t.Fatal(e)
+		}
+		dump, e := r.run(context.Background(), "dump", marked)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if !strings.Contains(string(dump), `exth[501].value = "EBOK"`) {
+			t.Fatalf("marked file is not EBOK: %s", dump)
+		}
+		back := filepath.Join(dir, "document.mobi")
+		if e := r.SetKindleShelf(context.Background(), marked, back, "documents"); e != nil {
+			t.Fatal(e)
+		}
+		if dump, e = r.run(context.Background(), "dump", back); e != nil || !strings.Contains(string(dump), `exth[501].value = "PDOC"`) {
+			t.Fatalf("file is not PDOC: %s, %v", dump, e)
+		}
+	})
 }

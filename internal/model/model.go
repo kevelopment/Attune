@@ -99,6 +99,7 @@ type Device struct {
 	TransferFormats           []string `json:"transferFormats,omitempty"`
 	AllowEPUBToMOBI           bool     `json:"allowEPUBToMOBI,omitempty"`
 	RequiresExplicitSelection bool     `json:"requiresExplicitSelection,omitempty"`
+	FixedTransferSettings     bool     `json:"fixedTransferSettings,omitempty"`
 }
 
 type DeviceBook struct {
@@ -123,7 +124,17 @@ type DeviceBook struct {
 	TitleSort   string            `json:"titleSort,omitempty"`
 	ModifiedAt  string            `json:"modifiedAt,omitempty"`
 	AddedAt     string            `json:"addedAt,omitempty"`
+	// KindleShelf is "books" or "documents" when read from the file's EXTH 501
+	// type; empty when unknown (e.g. MTP listings do not read file headers).
+	KindleShelf string `json:"kindleShelf,omitempty"`
+	// Protected marks DRM-encrypted files, which cannot be rewritten.
+	Protected bool `json:"protected,omitempty"`
 }
+
+const (
+	KindleShelfBooks     = "books"
+	KindleShelfDocuments = "documents"
+)
 
 type Conversion struct {
 	BookID string

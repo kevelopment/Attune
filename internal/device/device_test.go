@@ -489,3 +489,45 @@ func TestCommitTransferFallsBackWhenFilesystemLacksExclusiveRename(t *testing.T)
 		t.Fatalf("failed fallback left a partial final file: %v", err)
 	}
 }
+
+func TestReplaceBookKeepsNameAndSidecarAndLeavesNoTempFiles(t *testing.T) {
+	root := t.TempDir()
+	docs := filepath.Join(root, "documents")
+	if err := os.MkdirAll(filepath.Join(docs, "book.sdr"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docs, "book.mobi"), []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := testManager(root, "usb-1", 1<<20)
+	d := selected(root, "usb-1")
+	d.BookFolders, d.TransferFormats = []string{"documents"}, []string{"azw3", "mobi"}
+	prefix := func(ctx context.Context, source, output string) error {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(output, append([]byte("new:"), data...), 0600)
+	}
+	got, err := m.ReplaceBook(context.Background(), d, "documents/book.mobi", prefix)
+	if err != nil || got != "documents/book.mobi" {
+		t.Fatalf("ReplaceBook() = %q, %v", got, err)
+	}
+	if data, _ := os.ReadFile(filepath.Join(docs, "book.mobi")); string(data) != "new:old" {
+		t.Fatalf("replaced content = %q", data)
+	}
+	entries, _ := os.ReadDir(docs)
+	if len(entries) != 2 {
+		t.Fatalf("unexpected files after replace: %v", entries)
+	}
+	failing := func(context.Context, string, string) error { return errors.New("rewrite failed") }
+	if _, err = m.ReplaceBook(context.Background(), d, "documents/book.mobi", failing); err == nil {
+		t.Fatal("failed rewrite reported success")
+	}
+	if data, _ := os.ReadFile(filepath.Join(docs, "book.mobi")); string(data) != "new:old" {
+		t.Fatalf("failed rewrite changed the book: %q", data)
+	}
+	if _, err = m.ReplaceBook(context.Background(), d, "../outside.mobi", prefix); err == nil {
+		t.Fatal("path outside book folders was replaced")
+	}
+}

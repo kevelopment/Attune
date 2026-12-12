@@ -20,9 +20,10 @@ func (t *managerMTPTransport) Open(context.Context, string) (DeviceSession, erro
 }
 
 type managerMTPSession struct {
-	objects  map[string][]RemoteObject
-	uploaded []byte
-	deleted  []string
+	objects     map[string][]RemoteObject
+	uploaded    []byte
+	deleted     []string
+	failUploads int
 }
 
 func (s *managerMTPSession) Storages(context.Context) ([]TransportStorage, error) {
@@ -44,6 +45,10 @@ func (s *managerMTPSession) Upload(_ context.Context, _, parent, name string, sr
 	data, err := io.ReadAll(src)
 	if err != nil {
 		return RemoteObject{}, err
+	}
+	if s.failUploads > 0 {
+		s.failUploads--
+		return RemoteObject{}, errors.New("upload failed")
 	}
 	s.uploaded = data
 	object := RemoteObject{ID: "new-object-opaque", Name: name, Size: int64(len(data))}
@@ -170,3 +175,39 @@ func (*failingMTPTransport) Open(context.Context, string) (DeviceSession, error)
 
 var _ DeviceSession = (*managerMTPSession)(nil)
 var _ DeviceTransport = (*managerMTPTransport)(nil)
+
+func TestMTPReplaceBookReuploadsUnderSameNameAndRestoresOnFailure(t *testing.T) {
+	m, session := newManagerMTPFixture()
+	_, _ = m.RefreshTransports(context.Background())
+	devices, _ := m.Discover()
+	d := devices[0]
+	prefix := func(ctx context.Context, source, output string) error {
+		data, err := os.ReadFile(source)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(output, append([]byte("new:"), data...), 0600)
+	}
+	got, err := m.ReplaceBook(context.Background(), d, "existing-book-opaque", prefix)
+	if err != nil || got != "new-object-opaque" || string(session.uploaded) != "new:data" {
+		t.Fatalf("ReplaceBook() = %q, %v, uploaded %q", got, err, session.uploaded)
+	}
+	names := 0
+	for _, object := range session.objects["books-folder-opaque"] {
+		if object.Name == "existing.epub" {
+			names++
+		}
+	}
+	if names != 1 || session.deleted[0] != "existing-book-opaque" {
+		t.Fatalf("book was not replaced under the same name: %+v, deleted %v", session.objects, session.deleted)
+	}
+
+	session.failUploads = 1
+	// The fake download always returns 4 bytes of "data".
+	current := &session.objects["books-folder-opaque"][len(session.objects["books-folder-opaque"])-1]
+	current.ID, current.Size = "current-book", 4
+	got, err = m.ReplaceBook(context.Background(), d, "current-book", prefix)
+	if err == nil || !strings.Contains(err.Error(), "original was restored") || got != "new-object-opaque" || string(session.uploaded) != "data" {
+		t.Fatalf("failed replace = %q, %v, uploaded %q", got, err, session.uploaded)
+	}
+}

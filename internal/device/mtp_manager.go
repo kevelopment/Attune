@@ -67,6 +67,7 @@ func (m *Manager) discoverTransportDevices(ctx context.Context) ([]model.Device,
 					TransferFormats:           append([]string(nil), profile.TransferFormats...),
 					AllowEPUBToMOBI:           profile.AllowEPUBToMOBI,
 					RequiresExplicitSelection: profile.RequiresExplicitSelection,
+					FixedTransferSettings:     profile.FixedTransferSettings,
 				})
 			}
 		}
@@ -206,22 +207,9 @@ func (m *Manager) sendTransport(ctx context.Context, expected model.Device, sour
 	if folderErr != nil {
 		return "", errors.New("none of the configured reader book folders exists; choose a valid folder in reader transfer settings")
 	}
-	object, err := session.Upload(ctx, expected.StorageID, parentID, filename, input, info.Size(), progress)
+	object, err := uploadVerified(ctx, session, expected.StorageID, parentID, filename, source, progress)
 	if err != nil {
-		if errors.Is(err, ErrObjectExists) {
-			return "", fmt.Errorf("refusing to overwrite existing device file %q", filename)
-		}
 		return "", err
-	}
-	if object.ID == "" || object.Directory {
-		if object.ID != "" {
-			_ = session.Delete(context.Background(), expected.StorageID, object.ID)
-		}
-		return "", errors.New("device did not confirm the uploaded book")
-	}
-	if object.Size != info.Size() {
-		_ = session.Delete(context.Background(), expected.StorageID, object.ID)
-		return "", fmt.Errorf("device upload size mismatch: sent %d bytes, device reports %d", info.Size(), object.Size)
 	}
 	return object.ID, nil
 }
@@ -236,25 +224,128 @@ func (m *Manager) removeTransportBook(expected model.Device, objectID string) er
 		return err
 	}
 	defer session.Disconnect(context.Background())
+	object, err := findTransportBook(ctx, session, expected, objectID)
+	if err != nil {
+		return err
+	}
+	return session.Delete(ctx, expected.StorageID, object.ID)
+}
+
+// findTransportBook locates a book object inside the configured folders.
+func findTransportBook(ctx context.Context, session DeviceSession, expected model.Device, objectID string) (RemoteObject, error) {
 	for _, folder := range uniqueFolders(expected.BookFolders) {
 		objects, listErr := listTransportFolder(ctx, session, expected.StorageID, folder)
 		if listErr != nil {
 			if errors.Is(listErr, errRemoteFolderNotFound) {
 				continue
 			}
-			return fmt.Errorf("list %s on %s: %w", folder, expected.Name, listErr)
+			return RemoteObject{}, fmt.Errorf("list %s on %s: %w", folder, expected.Name, listErr)
 		}
 		for _, object := range objects {
 			if object.ID != objectID {
 				continue
 			}
 			if object.Directory || !supportedDeviceFormat(object.Name, expected.TransferFormats) || !containsBookFolderPath(expected.BookFolders, object.RelativePath) {
-				return errors.New("removal is limited to supported ebook files inside configured reader folders")
+				return RemoteObject{}, errors.New("changes are limited to supported ebook files inside configured reader folders")
 			}
-			return session.Delete(ctx, expected.StorageID, object.ID)
+			return object, nil
 		}
 	}
-	return errors.New("device book is no longer available")
+	return RemoteObject{}, errors.New("device book is no longer available")
+}
+
+// replaceTransportBook downloads a book, transforms it locally, then deletes
+// and re-uploads it under the same name: MTP cannot overwrite objects. If the
+// upload fails, the original is uploaded again. The returned object ID is new
+// whenever an upload succeeded, including the restore.
+func (m *Manager) replaceTransportBook(ctx context.Context, expected model.Device, objectID string, transform TransformFunc) (string, error) {
+	if objectID == "" {
+		return "", errors.New("device object identity is required")
+	}
+	_, session, err := m.openTransportSession(ctx, expected)
+	if err != nil {
+		return "", err
+	}
+	defer session.Disconnect(context.Background())
+	object, err := findTransportBook(ctx, session, expected, objectID)
+	if err != nil {
+		return "", err
+	}
+	parentID, err := resolveTransportFolder(ctx, session, expected.StorageID, pathpkg.Dir(object.RelativePath))
+	if err != nil {
+		return "", err
+	}
+	work, err := os.MkdirTemp("", "attune-replace-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+	original := filepath.Join(work, "original"+filepath.Ext(object.Name))
+	output := filepath.Join(work, "book"+filepath.Ext(object.Name))
+	file, err := os.OpenFile(original, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	err = session.Download(ctx, expected.StorageID, object.ID, file, nil)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", fmt.Errorf("download %s: %w", object.Name, err)
+	}
+	if st, statErr := os.Stat(original); statErr != nil || (object.Size > 0 && st.Size() != object.Size) {
+		return "", fmt.Errorf("download %s: incomplete copy", object.Name)
+	}
+	if err = transform(ctx, original, output); err != nil {
+		return "", err
+	}
+	if err = ctx.Err(); err != nil {
+		return "", err
+	}
+	if err = session.Delete(ctx, expected.StorageID, object.ID); err != nil {
+		return "", err
+	}
+	// Finish the swap even if the caller cancels now: the original is gone.
+	replaced, err := uploadVerified(context.Background(), session, expected.StorageID, parentID, object.Name, output, nil)
+	if err == nil {
+		return replaced.ID, nil
+	}
+	restored, restoreErr := uploadVerified(context.Background(), session, expected.StorageID, parentID, object.Name, original, nil)
+	if restoreErr != nil {
+		return "", fmt.Errorf("replace %s: %w; restoring the original also failed: %v", object.Name, err, restoreErr)
+	}
+	return restored.ID, fmt.Errorf("replace %s: %w; the original was restored", object.Name, err)
+}
+
+// uploadVerified uploads a local file and checks the device-reported object.
+func uploadVerified(ctx context.Context, session DeviceSession, storageID, parentID, name, source string, progress ProgressFunc) (RemoteObject, error) {
+	input, err := os.Open(source)
+	if err != nil {
+		return RemoteObject{}, err
+	}
+	defer input.Close()
+	info, err := input.Stat()
+	if err != nil {
+		return RemoteObject{}, err
+	}
+	object, err := session.Upload(ctx, storageID, parentID, name, input, info.Size(), progress)
+	if err != nil {
+		if errors.Is(err, ErrObjectExists) {
+			return RemoteObject{}, fmt.Errorf("refusing to overwrite existing device file %q", name)
+		}
+		return RemoteObject{}, err
+	}
+	if object.ID == "" || object.Directory {
+		if object.ID != "" {
+			_ = session.Delete(context.Background(), storageID, object.ID)
+		}
+		return RemoteObject{}, errors.New("device did not confirm the uploaded book")
+	}
+	if object.Size != info.Size() {
+		_ = session.Delete(context.Background(), storageID, object.ID)
+		return RemoteObject{}, fmt.Errorf("device upload size mismatch: sent %d bytes, device reports %d", info.Size(), object.Size)
+	}
+	return object, nil
 }
 
 func resolveTransportFolder(ctx context.Context, session DeviceSession, storageID, folder string) (string, error) {

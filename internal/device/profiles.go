@@ -12,6 +12,9 @@ type DeviceProfile struct {
 	TransferFormats           []string
 	AllowEPUBToMOBI           bool
 	RequiresExplicitSelection bool
+	// FixedTransferSettings means the device only works with the profile's
+	// folders and formats, so per-device overrides are not offered or applied.
+	FixedTransferSettings bool
 }
 
 // DeviceDescriptor contains the small set of identifying strings exposed by
@@ -39,6 +42,9 @@ var profileDefinitions = []profileDefinition{
 		profile: DeviceProfile{
 			ID: "kindle", Name: "Kindle", BookFolders: []string{"documents", "Documents"},
 			TransferFormats: []string{"azw3", "mobi", "prc"}, AllowEPUBToMOBI: true,
+			// Kindle only indexes documents/; Books vs Documents is decided by
+			// the file's EXTH 501 type, not by the folder it is copied to.
+			FixedTransferSettings: true,
 		},
 		tokens: []string{"kindle", "amazon"},
 	},

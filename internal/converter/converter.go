@@ -36,6 +36,10 @@ func (r *Runner) Version(ctx context.Context) (string, error) {
 	return v, nil
 }
 
+// kindleBookDocType stamps EXTH 501 as EBOK (with an EXTH 113 identifier).
+// Without it a Kindle shelves sideloaded files under Documents, not Books.
+const kindleBookDocType = "ebok"
+
 // Convert builds a dual-format legacy MOBI with metadata overrides. It writes
 // to a temporary sibling and only publishes output after validating the MOBI
 // PalmDB and MOBI headers.
@@ -74,11 +78,11 @@ func (r *Runner) Convert(ctx context.Context, source, output, title string, auth
 	defer os.Remove(buildPath)
 	// KDP's publishing preflight rejects coverless books, although a cover is
 	// optional for locally sideloaded reading on these legacy devices.
-	args := []string{"build", source, "-o", buildPath, "--legacy-mobi", "--no-validate"}
+	args := []string{"build", source, "-o", buildPath, "--legacy-mobi", "--no-validate", "--doc-type", kindleBookDocType}
 	if _, err = r.run(ctx, args...); err != nil {
 		return err
 	}
-	rewrite := []string{"rewrite-metadata", buildPath, "-o", tmpPath}
+	rewrite := []string{"rewrite-metadata", buildPath, "-o", tmpPath, "--doc-type", kindleBookDocType}
 	if strings.TrimSpace(title) != "" {
 		rewrite = append(rewrite, "--title", title)
 	}
@@ -95,6 +99,43 @@ func (r *Runner) Convert(ctx context.Context, source, output, title string, auth
 	}
 	if err = os.Link(tmpPath, outAbs); err != nil {
 		return fmt.Errorf("publish converted file: %w", err)
+	}
+	return nil
+}
+
+// SetKindleShelf writes a copy of an existing MOBI/AZW3 whose EXTH 501 type
+// puts it on the Kindle's Books ("books") or Documents ("documents") shelf.
+// Book content records are not touched.
+func (r *Runner) SetKindleShelf(ctx context.Context, source, output, shelf string) error {
+	docType := map[string]string{"books": kindleBookDocType, "documents": "pdoc"}[shelf]
+	if docType == "" {
+		return fmt.Errorf("unknown Kindle shelf %q", shelf)
+	}
+	outAbs, err := filepath.Abs(output)
+	if err != nil {
+		return err
+	}
+	if _, err = os.Lstat(outAbs); err == nil {
+		return fmt.Errorf("refusing to overwrite existing output %q", output)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(outAbs), ".kindling-*"+filepath.Ext(outAbs))
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	tmp.Close()
+	os.Remove(tmpPath)
+	defer os.Remove(tmpPath)
+	if _, err = r.run(ctx, "rewrite-metadata", source, "-o", tmpPath, "--doc-type", docType); err != nil {
+		return err
+	}
+	if st, statErr := os.Stat(tmpPath); statErr != nil || st.Size() == 0 {
+		return errors.New("Kindling produced no output")
+	}
+	if err = os.Link(tmpPath, outAbs); err != nil {
+		return fmt.Errorf("publish marked file: %w", err)
 	}
 	return nil
 }

@@ -163,6 +163,10 @@ export function ImportPaths($0: string[]): $CancellablePromise<model$0.ImportRes
     });
 }
 
+export function MoveKindleBooks($0: string, $1: string[], $2: string): $CancellablePromise<void> {
+    return $Call.ByID(3178246285, $0, $1, $2);
+}
+
 export function OpenBookFile($0: string, $1: string): $CancellablePromise<void> {
     return $Call.ByID(445165170, $0, $1);
 }

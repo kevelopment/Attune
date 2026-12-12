@@ -249,7 +249,7 @@ func listBooksInFolders(folders []string, root, volumeID string, transferFormats
 					CanRead: formats.CanRead(filepath.Ext(entry.Name())),
 					Authors: meta.authors, Language: meta.language, Subjects: meta.subjects, CoverURL: meta.coverURL,
 					Publisher: meta.publisher, Published: meta.published, Identifiers: meta.identifiers, Description: meta.description,
-					ModifiedAt: modifiedAt, AddedAt: addedAt,
+					ModifiedAt: modifiedAt, AddedAt: addedAt, KindleShelf: meta.kindleShelf, Protected: meta.protected,
 				})
 			}
 			return nil
@@ -453,16 +453,90 @@ func (m *Manager) Remove(expected model.Device, relativePath string) error {
 	if expected.Transport != "" && expected.Transport != "usb-storage" {
 		return m.removeTransportBook(expected, relativePath)
 	}
-	d, err := m.selectExpected(expected)
+	p, err := m.resolveMountedBook(expected, relativePath)
 	if err != nil {
 		return err
 	}
+	return os.Remove(p)
+}
+
+// TransformFunc writes a changed copy of source to output.
+type TransformFunc func(ctx context.Context, source, output string) error
+
+// ReplaceBook rewrites one device book through transform while keeping its
+// name and folder, so reader sidecars (e.g. Kindle .sdr progress) stay
+// attached. It returns the book's path or object ID, which changes on MTP.
+func (m *Manager) ReplaceBook(ctx context.Context, expected model.Device, relativePath string, transform TransformFunc) (string, error) {
+	if expected.Transport != "" && expected.Transport != "usb-storage" {
+		return m.replaceTransportBook(ctx, expected, relativePath, transform)
+	}
+	p, err := m.resolveMountedBook(expected, relativePath)
+	if err != nil {
+		return "", err
+	}
+	work, err := os.MkdirTemp("", "attune-replace-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(work)
+	output := filepath.Join(work, "book"+filepath.Ext(p))
+	if err = transform(ctx, p, output); err != nil {
+		return "", err
+	}
+	st, err := os.Stat(output)
+	if err != nil {
+		return "", err
+	}
+	if free, _, spaceErr := m.space(expected.Root); spaceErr != nil {
+		return "", spaceErr
+	} else if uint64(st.Size()) > free {
+		return "", fmt.Errorf("not enough free space: need %d bytes, have %d", st.Size(), free)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p), ".ebook-transfer-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	temp := tmp.Name()
+	tmp.Close()
+	defer os.Remove(temp)
+	digest, err := m.copy(ctx, output, temp)
+	if err != nil {
+		return "", err
+	}
+	if verified, hashErr := hashFile(temp); hashErr != nil || verified != digest {
+		return "", errors.New("copied file hash verification failed")
+	}
+	if _, err = m.resolveMountedBook(expected, relativePath); err != nil {
+		return "", err
+	}
+	// Keep the original until the new file is in place, then drop it.
+	backup := filepath.Join(filepath.Dir(p), ".attune-replace-"+filepath.Base(p))
+	if err = os.Rename(p, backup); err != nil {
+		return "", err
+	}
+	if err = os.Rename(temp, p); err != nil {
+		if restoreErr := os.Rename(backup, p); restoreErr != nil {
+			return "", fmt.Errorf("replace %s: %w; original kept at %s", filepath.Base(p), err, backup)
+		}
+		return "", err
+	}
+	_ = os.Remove(backup)
+	return relativePath, nil
+}
+
+// resolveMountedBook validates a device book path without following symlinks
+// and rechecks the volume identity, returning the absolute file path.
+func (m *Manager) resolveMountedBook(expected model.Device, relativePath string) (string, error) {
+	d, err := m.selectExpected(expected)
+	if err != nil {
+		return "", err
+	}
 	clean, pathErr := validateRelativeDevicePath(relativePath)
 	if pathErr != nil || !supportedDeviceFormat(filepath.Base(clean), d.TransferFormats) {
-		return errors.New("removal is limited to supported ebook files inside a configured book folder")
+		return "", errors.New("changes are limited to supported ebook files inside a configured book folder")
 	}
 	if !containsBookFolderPath(d.BookFolders, clean) {
-		return errors.New("removal path is outside configured book folders")
+		return "", errors.New("path is outside configured book folders")
 	}
 	parts := strings.Split(filepath.ToSlash(clean), "/")
 	p := filepath.Join(d.Root, clean)
@@ -472,27 +546,27 @@ func (m *Manager) Remove(expected model.Device, relativePath string) error {
 		cur = filepath.Join(cur, part)
 		st, e := os.Lstat(cur)
 		if e != nil {
-			return e
+			return "", e
 		}
 		if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-			return errors.New("refusing to traverse a symlink or non-directory")
+			return "", errors.New("refusing to traverse a symlink or non-directory")
 		}
 	}
 	st, err := os.Lstat(p)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refusing to remove non-regular or symlink file")
+		return "", errors.New("refusing to change a non-regular or symlink file")
 	}
 	current, err := m.findVolume(d.Root)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if current.ID != expected.ID {
-		return errors.New("device identity changed before removal")
+		return "", errors.New("device identity changed")
 	}
-	return os.Remove(p)
+	return p, nil
 }
 
 // Eject safely removes a validated mounted external volume.
@@ -571,6 +645,7 @@ func deviceForVolume(v volume, root string, free, total uint64) model.Device {
 		TransferFormats:           append([]string(nil), profile.TransferFormats...),
 		AllowEPUBToMOBI:           profile.AllowEPUBToMOBI,
 		RequiresExplicitSelection: profile.RequiresExplicitSelection,
+		FixedTransferSettings:     profile.FixedTransferSettings,
 	}
 }
 

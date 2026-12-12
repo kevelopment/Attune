@@ -1,4 +1,4 @@
-import type { AppState, Book, BookFile, BookMetadataEdit, BookPreview, Device, DeviceBook, DevicePreferences, ImportResult, Progress, ImportProgress, UpdateState, ReadingProgress, ReadingBookmark, ReaderLocation } from './types'
+import type { AppState, Book, BookFile, BookMetadataEdit, BookPreview, Device, DeviceBook, DevicePreferences, KindleShelf, ImportResult, Progress, ImportProgress, UpdateState, ReadingProgress, ReadingBookmark, ReaderLocation } from './types'
 import { Events } from '@wailsio/runtime'
 import * as AppBindings from '../bindings/attune/app'
 
@@ -48,7 +48,7 @@ function normalizeDevice(value: unknown): Device | null {
     id: source.id, name: safeString(source.name, 'Reader'), root: safeString(source.root), freeBytes: Math.max(0, safeNumber(source.freeBytes)),
     totalBytes: Math.max(0, safeNumber(source.totalBytes)), transport: safeString(source.transport), profileID: safeString(source.profileID),
     bookFolders: safeStrings(source.bookFolders), transferFormats: safeStrings(source.transferFormats), allowEPUBToMOBI: source.allowEPUBToMOBI === true,
-    requiresExplicitSelection: source.requiresExplicitSelection === true,
+    requiresExplicitSelection: source.requiresExplicitSelection === true, fixedTransferSettings: source.fixedTransferSettings === true,
   }
 }
 function normalizeAppState(value: unknown): AppState {
@@ -78,6 +78,7 @@ function normalizeDeviceBooks(value: unknown): DeviceBook[] {
       identifiers: safeStringMap(source.identifiers), description: safeString(source.description), series: safeString(source.series),
       seriesIndex: safeString(source.seriesIndex), authorSort: safeStrings(source.authorSort), titleSort: safeString(source.titleSort),
       pageCount: Math.max(0, safeNumber(source.pageCount)), addedAt: safeString(source.addedAt), modifiedAt: safeString(source.modifiedAt),
+      kindleShelf: source.kindleShelf === 'books' || source.kindleShelf === 'documents' ? source.kindleShelf : undefined, protected: source.protected === true,
     }]
   })
 }
@@ -97,7 +98,7 @@ const previewBooks: Book[] = sampleTitles.map((title, i) => {
   added.setTime(added.getTime() - (i % 3) * 1000)
   return { id: `sample-${i}`, title, authors: [sampleAuthors[i % sampleAuthors.length]], language: 'en', sha256: '', coverURL: `preview:${i}`, addedAt: added.toISOString(), importBatchID: `sample-batch-${batch}`, revision: 1 }
 })
-const previewState: AppState = { books: previewWelcome ? [] : previewBooks, devices: [{ id: 'kindle-preview', name: 'Kindle', root: '/Volumes/Kindle', freeBytes: 842_000_000, totalBytes: 1_600_000_000 }], converterReady: true, converterVersion: 'preview', libraryPath: '~/Library/Application Support/Ebook Library' }
+const previewState: AppState = { books: previewWelcome ? [] : previewBooks, devices: [{ id: 'kindle-preview', name: 'Kindle', root: '/Volumes/Kindle', freeBytes: 842_000_000, totalBytes: 1_600_000_000, profileID: 'kindle', bookFolders: ['documents', 'Documents'], transferFormats: ['azw3', 'mobi', 'prc'], allowEPUBToMOBI: true, fixedTransferSettings: true }], converterReady: true, converterVersion: 'preview', libraryPath: '~/Library/Application Support/Ebook Library' }
 const previewCalibreLibraries = [{ path: '~/Books/Calibre Library', name: 'Calibre Library' }]
 const updateScenario = new URLSearchParams(location.search).get('update')
 let previewUpdate: UpdateState = { currentVersion: '0.0.5', latestVersion: updateScenario && updateScenario !== 'latest' ? '0.0.6' : '', available: !!updateScenario && updateScenario !== 'latest', downloaded: updateScenario === 'ready', status: updateScenario === 'ready' ? 'ready' : updateScenario === 'error' ? 'error' : updateScenario === 'available' ? 'available' : 'idle', releaseURL: 'https://github.com/kevelopment/Attune/releases', releaseNotes: 'A few thoughtful improvements for your library.', progress: updateScenario === 'ready' ? 100 : 0, received: 0, total: 0, error: updateScenario === 'error' ? 'The update could not be downloaded. Please try again.' : '' }
@@ -108,7 +109,7 @@ const previewDevice: Device = { ...previewState.devices[0] }
 let listeners: ((p: Progress) => void)[] = []
 let importListeners: ((p: ImportProgress) => void)[] = []
 let previewTransfer: Progress | null = null
-let previewDeviceBooks: DeviceBook[] = previewBooks.slice(0, 6).map((book, i) => ({ path: `documents/${book.title}.mobi`, name: `${book.title}.mobi`, size: 257000 + i * 113000, bookID: book.id, canRead: true, title: book.title, authors: book.authors, language: book.language, coverURL: book.coverURL }))
+let previewDeviceBooks: DeviceBook[] = previewBooks.slice(0, 6).map((book, i) => ({ path: `documents/${book.title}.mobi`, name: `${book.title}.mobi`, size: 257000 + i * 113000, bookID: book.id, canRead: true, title: book.title, authors: book.authors, language: book.language, coverURL: book.coverURL, kindleShelf: i % 2 ? 'books' : 'documents' }))
 const previewReadingProgress = new Map<string, ReadingProgress>()
 const previewReadingBookmarks = new Map<string, ReadingBookmark[]>()
 const previewReaderLocations = new Map<string, ReaderLocation>()
@@ -370,6 +371,10 @@ export const bridge = {
       listeners.forEach(fn => fn(previewTransfer!))
       previewTransfer = null
     }
+  },
+  async moveKindleBooks(id: string, paths: string[], shelf: KindleShelf): Promise<void> {
+    if (!isPreview) return api('MoveKindleBooks', id, paths, shelf)
+    previewDeviceBooks = previewDeviceBooks.map(b => paths.includes(b.path) ? { ...b, kindleShelf: shelf } : b)
   },
   async removeDeviceBooks(id: string, paths: string[]): Promise<void> {
     if (!isPreview) return api('RemoveDeviceBooks', id, paths)

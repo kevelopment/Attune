@@ -41,6 +41,7 @@ type appBindings interface {
 	SendBooks(string, []string) error
 	CancelTransfer()
 	RemoveDeviceBooks(string, []string) error
+	MoveKindleBooks(string, []string, string) error
 	EjectDevice(string) error
 	OpenLibraryFolder() error
 	ChangeLibraryLocation() (string, error)

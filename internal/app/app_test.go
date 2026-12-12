@@ -24,6 +24,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 
+	"attune/internal/device"
 	"attune/internal/library"
 	"attune/internal/model"
 )
@@ -170,7 +171,7 @@ func testApp(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	d := model.Device{ID: "fake-kindle", Name: "Kindle", Root: filepath.Join(t.TempDir(), "device"), Transport: "usb-storage", ProfileID: "kindle", BookFolders: []string{"documents", "Documents"}, TransferFormats: []string{"azw3", "mobi", "prc"}, AllowEPUBToMOBI: true}
+	d := model.Device{ID: "fake-kindle", Name: "Kindle", Root: filepath.Join(t.TempDir(), "device"), Transport: "usb-storage", ProfileID: "kindle", BookFolders: []string{"documents", "Documents"}, TransferFormats: []string{"azw3", "mobi", "prc"}, AllowEPUBToMOBI: true, FixedTransferSettings: true}
 	return &App{ctx: context.Background(), root: root, store: store, manager: &fakeManager{device: d}, converter: &fakeConverter{}, converterVersion: "test", selected: map[string]model.Device{}, emit: func(string, ...interface{}) {}}
 }
 
@@ -1111,6 +1112,7 @@ func TestDevicePreferencesPersistAndRequireUnknownProfileSelection(t *testing.T)
 	manager.device.BookFolders = []string{"Books", "Documents"}
 	manager.device.TransferFormats = nil
 	manager.device.RequiresExplicitSelection = true
+	manager.device.FixedTransferSettings = false
 
 	state, err := a.GetState()
 	if err != nil || len(state.Devices) != 1 || !state.Devices[0].RequiresExplicitSelection {
@@ -1171,6 +1173,9 @@ type fakeManager struct {
 	started        atomic.Int32
 	cancelled      atomic.Bool
 	discoverErr    error
+	replaced       []string
+	// replaceSourceDir holds local files that stand in for device books.
+	replaceSourceDir string
 }
 
 func (m *fakeManager) Discover() ([]model.Device, error) {
@@ -1200,12 +1205,26 @@ func (m *fakeManager) Send(ctx context.Context, d model.Device, source, filename
 	}
 	return filepath.Join("documents", filename), nil
 }
-func (m *fakeManager) Remove(model.Device, string) error         { return nil }
+func (m *fakeManager) Remove(model.Device, string) error { return nil }
+func (m *fakeManager) ReplaceBook(ctx context.Context, d model.Device, p string, transform device.TransformFunc) (string, error) {
+	m.replaced = append(m.replaced, p)
+	return p + "-replaced", transform(ctx, filepath.Join(m.replaceSourceDir, p), filepath.Join(m.replaceSourceDir, p+".out"))
+}
 func (m *fakeManager) Eject(context.Context, model.Device) error { return nil }
 
 type fakeConverter struct {
 	calls       atomic.Int32
+	marks       atomic.Int32
 	convertHook func()
+}
+
+func (c *fakeConverter) SetKindleShelf(ctx context.Context, source, output, shelf string) error {
+	c.marks.Add(1)
+	content, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(output, append([]byte(shelf+":"), content...), 0o600)
 }
 
 func (*fakeConverter) Version(context.Context) (string, error) { return "test", nil }
@@ -1224,4 +1243,109 @@ func (c *fakeConverter) Convert(ctx context.Context, source, output, title strin
 		c.convertHook()
 	}
 	return nil
+}
+
+func TestKindleIgnoresSavedTransferOverrides(t *testing.T) {
+	a := testApp(t)
+	manager := a.manager.(*fakeManager)
+	if _, err := a.GetState(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate overrides saved by an older version that allowed editing them.
+	if err := a.store.SaveDevicePreferences(manager.device.ID, []string{"Books"}, []string{"epub"}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := a.GetState()
+	if err != nil || len(state.Devices) != 1 {
+		t.Fatalf("state = %#v, %v", state.Devices, err)
+	}
+	if d := state.Devices[0]; strings.Join(d.BookFolders, ",") != "documents,Documents" || strings.Join(d.TransferFormats, ",") != "azw3,mobi,prc" {
+		t.Fatalf("Kindle overrides were applied: %#v", d)
+	}
+	prefs, err := a.GetDevicePreferences(manager.device.ID)
+	if err != nil || prefs.Customized || strings.Join(prefs.Folders, ",") != "documents,Documents" {
+		t.Fatalf("Kindle preferences = %#v, %v", prefs, err)
+	}
+	if err = a.SaveDevicePreferences(manager.device.ID, []string{"Books"}, []string{"epub"}); err == nil {
+		t.Fatal("Kindle transfer settings were saved")
+	}
+}
+
+func TestMarkKindleBookCachesEBOKCopyAndSkipsOtherFormats(t *testing.T) {
+	a := testApp(t)
+	source := filepath.Join(t.TempDir(), "book.epub")
+	writeTestEPUB(t, source, "Native")
+	if result, err := a.ImportPaths([]string{source}); err != nil || result.Imported != 1 {
+		t.Fatalf("import = %#v, %v", result, err)
+	}
+	books, err := a.store.ListBooks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	azw3 := filepath.Join(t.TempDir(), "book.azw3")
+	if err = os.WriteFile(azw3, []byte("azw3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	asset := model.BookFile{Format: "azw3", SHA256: "abc"}
+	conv := a.converter.(*fakeConverter)
+	for i := 0; i < 2; i++ {
+		marked, err := a.markKindleBook(context.Background(), books[0], asset, azw3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(marked); string(got) != "books:azw3" || filepath.Ext(marked) != ".azw3" {
+			t.Fatalf("marked copy = %q at %s", got, marked)
+		}
+	}
+	if conv.marks.Load() != 1 {
+		t.Fatalf("marked %d times; want cached copy reused", conv.marks.Load())
+	}
+	if _, err = a.markKindleBook(context.Background(), books[0], model.BookFile{Format: "pdf"}, azw3); err == nil {
+		t.Fatal("PDF was rewritten")
+	}
+}
+
+func TestMoveKindleBooksRewritesInPlaceAndKeepsTransferRecord(t *testing.T) {
+	a := testApp(t)
+	manager := a.manager.(*fakeManager)
+	manager.replaceSourceDir = t.TempDir()
+	if _, err := a.GetState(); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "book.epub")
+	writeTestEPUB(t, source, "Shelf")
+	if result, err := a.ImportPaths([]string{source}); err != nil || result.Imported != 1 {
+		t.Fatalf("import = %#v, %v", result, err)
+	}
+	books, err := a.store.ListBooks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(manager.replaceSourceDir, "book.azw3"), []byte("azw3"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.store.RecordTransfer(manager.device.ID, books[0].ID, "book.azw3", "key"); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.MoveKindleBooks(manager.device.ID, []string{"book.azw3"}, model.KindleShelfBooks); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(manager.replaceSourceDir, "book.azw3.out")); string(got) != "books:azw3" {
+		t.Fatalf("rewritten book = %q", got)
+	}
+	if key, err := a.store.TransferKey(manager.device.ID, "book.azw3-replaced"); err != nil || key != "key" {
+		t.Fatalf("transfer record after move = %q, %v", key, err)
+	}
+	if a.busy {
+		t.Fatal("app stayed busy after moving books")
+	}
+	if err = os.WriteFile(filepath.Join(manager.replaceSourceDir, "manual.pdf"), []byte("pdf"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.MoveKindleBooks(manager.device.ID, []string{"manual.pdf"}, model.KindleShelfBooks); err == nil {
+		t.Fatal("PDF was moved between Kindle shelves")
+	}
+	if err = a.MoveKindleBooks(manager.device.ID, []string{"book.azw3"}, "shelf"); err == nil {
+		t.Fatal("unknown shelf accepted")
+	}
 }

@@ -60,12 +60,14 @@ type deviceManager interface {
 	List(model.Device) ([]model.DeviceBook, error)
 	Send(context.Context, model.Device, string, string) (string, error)
 	Remove(model.Device, string) error
+	ReplaceBook(context.Context, model.Device, string, device.TransformFunc) (string, error)
 	Eject(context.Context, model.Device) error
 }
 
 type converterRunner interface {
 	Version(context.Context) (string, error)
 	Convert(context.Context, string, string, string, []string) error
+	SetKindleShelf(context.Context, string, string, string) error
 }
 
 func NewApp() *App {
@@ -282,14 +284,8 @@ func (a *App) GetState() (model.AppState, error) {
 		if err := a.store.RecordDevice(d); err != nil {
 			return model.AppState{}, err
 		}
-		if folders, formats, found, err := a.store.LoadDevicePreferences(d.ID); err != nil {
+		if err := a.applyDevicePreferences(&d); err != nil {
 			return model.AppState{}, fmt.Errorf("load preferences for %s: %w", d.Name, err)
-		} else if found {
-			d.BookFolders = folders
-			d.TransferFormats = formats
-			if d.ProfileID == "generic" {
-				d.RequiresExplicitSelection = len(folders) == 0 || len(formats) == 0
-			}
 		}
 		// Operations receive the effective settings from this AppState value.
 		devices[i] = d
@@ -839,14 +835,8 @@ func (a *App) SelectDevice() (model.Device, error) {
 	if err = a.store.RecordDevice(d); err != nil {
 		return d, err
 	}
-	if folders, formats, found, prefErr := a.store.LoadDevicePreferences(d.ID); prefErr != nil {
-		return d, prefErr
-	} else if found {
-		d.BookFolders = folders
-		d.TransferFormats = formats
-		if d.ProfileID == "generic" {
-			d.RequiresExplicitSelection = len(folders) == 0 || len(formats) == 0
-		}
+	if err = a.applyDevicePreferences(&d); err != nil {
+		return d, err
 	}
 	a.selected[d.ID] = d
 	a.event("devices:changed")
@@ -874,6 +864,11 @@ func (a *App) GetDeviceBooks(id string) ([]model.DeviceBook, error) {
 	books, err := a.manager.List(d)
 	if books == nil {
 		books = []model.DeviceBook{}
+	}
+	if d.ProfileID != "kindle" {
+		for i := range books {
+			books[i].KindleShelf = ""
+		}
 	}
 	if err == nil {
 		a.mu.Lock()
@@ -960,7 +955,7 @@ func mergeLibraryMetadata(dst *model.DeviceBook, src model.Book) {
 }
 
 func cacheKey(b model.Book, version string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00kindle-1-2\x00%s", b.SHA256, b.Revision, version)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00kindle-ebok-1\x00%s", b.SHA256, b.Revision, version)))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -1044,10 +1039,20 @@ func (a *App) send(ctx context.Context, d model.Device, ids []string) {
 			fail(err)
 			return
 		}
+		marked := false
+		if !converted && d.ProfileID == "kindle" {
+			if markedSource, markErr := a.markKindleBook(ctx, b, asset, source); markErr == nil {
+				source, marked = markedSource, true
+			} else if ctx.Err() != nil {
+				fail(ctx.Err())
+				return
+			}
+			// Otherwise send the original; Kindle may then shelve it as a document.
+		}
 		// Conversion assets are content-addressed and cached separately; existing
 		// compatible files are transferred directly without changing the original.
 		digest := asset.SHA256
-		if converted {
+		if converted || marked {
 			digest, err = fileHash(source)
 		}
 		if err != nil {
@@ -1193,6 +1198,39 @@ func (a *App) convertForKindle(ctx context.Context, book model.Book, progress fu
 	return model.BookFile{Format: "mobi", SHA256: digest}, output, err
 }
 
+// markKindleBook returns a cached copy of a library MOBI/AZW3 stamped as EBOK
+// so Kindle lists it under Books. The library file itself is never changed.
+func (a *App) markKindleBook(ctx context.Context, book model.Book, asset model.BookFile, source string) (string, error) {
+	if asset.Format != "azw3" && asset.Format != "mobi" {
+		return "", fmt.Errorf("%s files are sent unchanged", asset.Format)
+	}
+	if a.converterErr != nil {
+		return "", a.converterErr
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00kindle-ebok-1\x00%s", asset.SHA256, a.converterVersion)))
+	key := hex.EncodeToString(sum[:])
+	expected := filepath.Join(a.root, "conversions", key+"."+asset.Format)
+	cached, err := a.store.GetConversion(key)
+	if err != nil {
+		return "", err
+	}
+	if st, statErr := os.Lstat(expected); statErr == nil {
+		if cached == expected && st.Mode().IsRegular() && st.Size() > 0 {
+			return expected, nil
+		}
+		if err = os.Remove(expected); err != nil {
+			return "", err
+		}
+	}
+	if err = os.MkdirAll(filepath.Dir(expected), 0o700); err != nil {
+		return "", err
+	}
+	if err = a.converter.SetKindleShelf(ctx, source, expected, model.KindleShelfBooks); err != nil {
+		return "", err
+	}
+	return expected, a.store.SaveConversion(book.ID, key, expected)
+}
+
 func (a *App) findExistingTransfer(d model.Device, filename, digest, transferKey string) (string, bool, error) {
 	if d.Transport != "" && d.Transport != "usb-storage" {
 		books, err := a.manager.List(d)
@@ -1309,6 +1347,66 @@ func (a *App) RemoveDeviceBooks(id string, paths []string) error {
 		}
 	}
 	a.event("devices:changed")
+	return nil
+}
+
+// MoveKindleBooks puts device books on the Kindle's Books or Documents shelf by
+// rewriting their EXTH 501 type in place. Names stay the same, so the Kindle
+// keeps reading progress and Attune keeps one entry per book.
+func (a *App) MoveKindleBooks(id string, paths []string, shelf string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	if shelf != model.KindleShelfBooks && shelf != model.KindleShelfDocuments {
+		return fmt.Errorf("unknown Kindle shelf %q", shelf)
+	}
+	d, err := a.findDevice(id)
+	if err != nil {
+		return err
+	}
+	if d.ProfileID != "kindle" {
+		return errors.New("only Kindle readers have Books and Documents shelves")
+	}
+	if a.converterErr != nil {
+		return fmt.Errorf("moving books needs the converter, which is unavailable: %w", a.converterErr)
+	}
+	a.mu.Lock()
+	if a.closing {
+		a.mu.Unlock()
+		return errors.New("application is shutting down")
+	}
+	if a.busy {
+		a.mu.Unlock()
+		return errors.New("wait for the transfer to finish before moving books")
+	}
+	a.busy = true
+	a.jobs.Add(1)
+	ctx := a.ctx
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.busy = false
+		a.mu.Unlock()
+		a.jobs.Done()
+		a.event("devices:changed")
+	}()
+	transform := func(ctx context.Context, source, output string) error {
+		if ext := strings.ToLower(filepath.Ext(source)); ext != ".mobi" && ext != ".azw3" {
+			return errors.New("only AZW3 and MOBI books can be moved between Books and Documents")
+		}
+		return a.converter.SetKindleShelf(ctx, source, output, shelf)
+	}
+	for _, p := range paths {
+		newPath, replaceErr := a.manager.ReplaceBook(ctx, d, p, transform)
+		if newPath != "" && newPath != p {
+			if err = a.store.MoveTransfer(d.ID, p, newPath); err != nil {
+				return err
+			}
+		}
+		if replaceErr != nil {
+			return replaceErr
+		}
+	}
 	return nil
 }
 

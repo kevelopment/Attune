@@ -1233,6 +1233,13 @@ func (s *Store) TransferKey(deviceID, p string) (string, error) {
 	}
 	return k, err
 }
+
+// MoveTransfer keeps a transfer record when a device file gets a new path or
+// object ID, e.g. after it was rewritten over MTP.
+func (s *Store) MoveTransfer(deviceID, oldPath, newPath string) error {
+	_, err := s.db.Exec(`UPDATE device_books SET path=? WHERE device_id=? AND path=?`, newPath, deviceID, oldPath)
+	return err
+}
 func (s *Store) ForgetTransfer(deviceID, p string) error {
 	_, err := s.db.Exec(`DELETE FROM device_books WHERE device_id=? AND path=?`, deviceID, p)
 	return err
