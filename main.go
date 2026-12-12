@@ -75,7 +75,9 @@ func main() {
 		Linux:            application.LinuxWindow{WindowIsTranslucent: runtime.GOOS == "linux"},
 		Mac: application.MacWindow{
 			Backdrop: application.MacBackdropTranslucent,
-			TitleBar: application.MacTitleBar{AppearsTransparent: true, HideTitle: true, FullSizeContent: true, UseToolbar: false, HideToolbarSeparator: true},
+			// The unified toolbar makes the titlebar ~52pt tall, which vertically
+			// centers the traffic lights on the 54px web top bar.
+			TitleBar: application.MacTitleBarHiddenInsetUnified,
 		},
 	})
 	service.core.SetDesktop(newWailsDesktop(app))
