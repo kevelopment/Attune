@@ -591,9 +591,31 @@ func (m *Manager) Eject(ctx context.Context, expected model.Device) error {
 		return errors.New("device identity changed before eject")
 	}
 	if err = ejectVolume(ctx, current, m.command); err != nil {
-		return fmt.Errorf("eject %s: %w", d.Name, err)
+		// diskutil can fail or time out after the OS has already unmounted the
+		// volume; a vanished mount point means the eject went through.
+		if _, statErr := os.Stat(d.Root); os.IsNotExist(statErr) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("%s is still finishing writes. Wait a moment, then eject it again", d.Name)
+		}
+		if reason := commandReason(err); reason != "" {
+			return fmt.Errorf("couldn't eject %s: %s", d.Name, reason)
+		}
+		return fmt.Errorf("couldn't eject %s: %w", d.Name, err)
 	}
 	return nil
+}
+
+// commandReason returns the last line a failed command wrote to stderr, which
+// for diskutil names the app keeping the volume busy.
+func commandReason(err error) string {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(exitErr.Stderr)), "\n")
+	return strings.TrimSpace(lines[len(lines)-1])
 }
 
 func (m *Manager) findVolume(root string) (volume, error) {
@@ -902,8 +924,11 @@ func hashFile(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 func runCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, e := cmd.Output()
 	if len(out) > maxCommandOutput {

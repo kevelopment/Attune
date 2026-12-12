@@ -1416,19 +1416,34 @@ func (a *App) EjectDevice(id string) error {
 		return err
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.closing {
+		a.mu.Unlock()
 		return errors.New("application is shutting down")
 	}
 	if a.busy {
+		a.mu.Unlock()
 		return errors.New("wait for the transfer to finish before ejecting")
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Second)
+	// Flushing a FAT volume after large writes can take a while; hold the busy
+	// flag rather than the lock so the rest of the app stays responsive.
+	a.busy = true
+	a.jobs.Add(1)
+	parent := a.ctx
+	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.busy = false
+		a.mu.Unlock()
+		a.jobs.Done()
+	}()
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 	if err = a.manager.Eject(ctx, d); err != nil {
 		return err
 	}
+	a.mu.Lock()
 	delete(a.selected, id)
+	a.mu.Unlock()
 	a.event("devices:changed")
 	return nil
 }

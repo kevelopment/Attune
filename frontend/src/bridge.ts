@@ -374,6 +374,7 @@ export const bridge = {
   },
   async moveKindleBooks(id: string, paths: string[], shelf: KindleShelf): Promise<void> {
     if (!isPreview) return api('MoveKindleBooks', id, paths, shelf)
+    await new Promise(resolve => window.setTimeout(resolve, 1500))
     previewDeviceBooks = previewDeviceBooks.map(b => paths.includes(b.path) ? { ...b, kindleShelf: shelf } : b)
   },
   async removeDeviceBooks(id: string, paths: string[]): Promise<void> {

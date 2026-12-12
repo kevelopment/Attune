@@ -108,6 +108,7 @@ export default function App() {
   const [progress, setProgress] = useState<Progress | null>(null)
   const { notify, dismiss } = useNotifications()
   const [busy, setBusy] = useState(false)
+  const [movingPaths, setMovingPaths] = useState<string[]>([])
   const [changingLibrary, setChangingLibrary] = useState(false)
   const [dragging, setDragging] = useState(false)
   const [editing, setEditing] = useState(false)
@@ -618,6 +619,7 @@ export default function App() {
   }
   function eject() {
     if (!device) return
+    if (movingPaths.length) { notify({ text: 'Wait for the books to finish moving before ejecting.', kind: 'status' }); return }
     const target = device
     setConfirmation({ title: `Eject ${target.name}?`, description: 'Finish writing to the device and disconnect it safely.', confirmLabel: 'Eject device', action: () => {
       if (ejectingDeviceIDs.current.has(target.id)) return
@@ -629,7 +631,7 @@ export default function App() {
       setActiveMenu(null)
       setState(current => current ? { ...current, devices: current.devices.filter(item => item.id !== target.id) } : current)
       const activityID = begin('eject', `Eject ${target.name}`)
-      updateActivity(activityID, { detail: 'Waiting for the device to finish disconnecting safely' })
+      updateActivity(activityID, { detail: 'Finishing writes and disconnecting. This can take a minute after large transfers.' })
       void (async () => {
         setBusy(true)
         try {
@@ -658,15 +660,35 @@ export default function App() {
     setConfirmation({ title: `Remove ${paths.length} ${single ? 'book' : 'books'} from ${device.name}?`, description: 'Your library copies will stay on this computer.', confirmLabel: 'Remove from device', action: () => { void run(() => bridge.removeDeviceBooks(device.id, paths), async () => { setDeviceSelection(s => s.filter(path => !paths.includes(path))); setDeviceBooks(await bridge.getDeviceBooks(device.id)); notify({ text: `${single ? 'Book' : 'Books'} removed from ${device.name}`, kind: 'success' }) }) } })
   }
   function removeFromDevice() { confirmRemoveFromDevice([...deviceSelection]) }
-  function moveKindleBooks(paths: string[], shelf: KindleShelf) {
+  // Moves run one book at a time in the background so the window stays usable:
+  // the activity indicator shows progress and each row shows "Moving…".
+  async function moveKindleBooks(paths: string[], shelf: KindleShelf) {
     setActiveMenu(null)
     if (!device || !paths.length) return
+    if (movingPaths.length || transferActive) { notify({ text: 'Wait for the current operation to finish before moving more books.', kind: 'status' }); return }
+    const target = device
     const label = shelf === 'books' ? 'Books' : 'Documents'
-    void run(() => bridge.moveKindleBooks(device.id, paths, shelf), async () => {
+    const titleOf = (path: string) => { const book = deviceBooks.find(b => b.path === path); return book ? book.title || fileTitle(book.name) : fileTitle(path.split(/[\\/]/).pop() ?? path) }
+    const activityID = begin('move', paths.length === 1 ? `Move ${titleOf(paths[0])} to ${label}` : `Move ${paths.length} books to ${label}`)
+    setMovingPaths(paths)
+    let moved = 0
+    try {
+      for (const path of paths) {
+        updateActivity(activityID, { current: moved, total: paths.length, detail: `Rewriting ${titleOf(path)} on ${target.name}` })
+        await bridge.moveKindleBooks(target.id, [path], shelf)
+        moved++
+        setMovingPaths(current => current.filter(p => p !== path))
+      }
+      updateActivity(activityID, { status: 'success', current: moved, total: paths.length, detail: `Listed under ${label} after you eject ${target.name}` })
+      notify({ text: `${moved === 1 ? 'Book' : `${moved} books`} moved to ${label}. ${target.name} may update its library after you eject it.`, kind: 'success' })
+    } catch (e) {
+      updateActivity(activityID, { status: 'error', current: moved, total: paths.length, detail: `${moved} of ${paths.length} moved · ${message(e)}` })
+      notify({ text: message(e), kind: 'error' })
+    } finally {
+      setMovingPaths([])
       setDeviceSelection(s => s.filter(path => !paths.includes(path)))
-      setDeviceBooks(await bridge.getDeviceBooks(device.id))
-      notify({ text: `${paths.length === 1 ? 'Book' : `${paths.length} books`} moved to ${label}. ${device.name} may update its library after you eject it.`, kind: 'success' })
-    })
+      try { setDeviceBooks(await bridge.getDeviceBooks(target.id)) } catch { /* the device refresh banner covers this */ }
+    }
   }
   const kindleMovablePaths = device?.profileID === 'kindle' ? deviceBooks.filter(book => deviceSelection.includes(book.path) && canChangeKindleShelf(book) && book.kindleShelf !== 'books').map(book => book.path) : []
   function toggle(id: string, e?: React.MouseEvent) { setSelected(s => s.includes(id) ? s.filter(x => x !== id) : e?.shiftKey ? [...s, id] : [...s, id]) }
@@ -751,7 +773,7 @@ export default function App() {
               <BookSizeControl value={bookSize} onChange={setBookSize}/>
               {page !== 'recent' && <div className="segmented" role="group" aria-label="View layout"><button aria-label="Grid view" aria-pressed={layout === 'grid'} className={layout === 'grid' ? 'chosen' : ''} onClick={() => setLayout('grid')}><Grid2X2 size={16}/></button><button aria-label="List view" aria-pressed={layout === 'list'} className={layout === 'list' ? 'chosen' : ''} onClick={() => setLayout('list')}><List size={17}/></button></div>}
             </div>
-            {isDevice ? <>{kindleMovablePaths.length > 0 && <button className="toolbar-button compact-action" title={`Move ${kindleMovablePaths.length} selected books to the Kindle's Books shelf`} aria-label={`Move ${kindleMovablePaths.length} selected books to Books`} onClick={() => moveKindleBooks(kindleMovablePaths, 'books')} disabled={busy || transferActive}><LibrarySquare size={16}/><span>Move to Books ({kindleMovablePaths.length})</span></button>}{deviceSelection.length > 0 && <button className="toolbar-button danger-button compact-action" title={`Remove ${deviceSelection.length} selected books from device`} aria-label={`Remove ${deviceSelection.length} selected books from device`} onClick={() => void removeFromDevice()}><Trash2 size={16}/><span>Remove ({deviceSelection.length})</span></button>}{device && <button className="toolbar-button compact-action" title="Add from library" aria-label="Add from library" onClick={() => navigateTo('library')}><Send size={16}/><span>Add from library</span></button>}</> : <>
+            {isDevice ? <>{kindleMovablePaths.length > 0 && <button className="toolbar-button compact-action" title={`Move ${kindleMovablePaths.length} selected books to the Kindle's Books shelf`} aria-label={`Move ${kindleMovablePaths.length} selected books to Books`} onClick={() => void moveKindleBooks(kindleMovablePaths, 'books')} disabled={busy || transferActive || movingPaths.length > 0}><LibrarySquare size={16}/><span>Move to Books ({kindleMovablePaths.length})</span></button>}{deviceSelection.length > 0 && <button className="toolbar-button danger-button compact-action" title={`Remove ${deviceSelection.length} selected books from device`} aria-label={`Remove ${deviceSelection.length} selected books from device`} onClick={() => void removeFromDevice()}><Trash2 size={16}/><span>Remove ({deviceSelection.length})</span></button>}{device && <button className="toolbar-button compact-action" title="Add from library" aria-label="Add from library" onClick={() => navigateTo('library')}><Send size={16}/><span>Add from library</span></button>}</> : <>
               {selected.length > 0 && <button className="toolbar-button danger-button compact-action" title={`Remove ${selected.length} selected books`} aria-label={`Remove ${selected.length} selected books`} onClick={() => void deleteSelected()}><Trash2 size={16}/><span>Remove ({selected.length})</span></button>}
               {selected.length > 0 && device && <button className="toolbar-button compact-action" title={`Send ${selected.length} selected books to ${device.name}`} aria-label={`Send ${selected.length} selected books to ${device.name}`} onClick={() => void send(selected)} disabled={!canSendToDevice}><Send size={16}/><span>Send to {device.name} <em>{selected.length}</em></span></button>}
             </>}
@@ -760,7 +782,7 @@ export default function App() {
         </section>
         <div className={`book-area ${dragging ? 'dragging' : ''}`} data-drop-target={isDevice ? 'device' : 'library'}>
           {dragging && <div className="drop-overlay"><div><Upload size={27}/><b>Drop books to add them</b><span>Your originals stay untouched</span></div></div>}
-          {isDevice ? device ? <DeviceList deviceBooks={visibleDeviceBooks} deviceName={device.name} layout={layout} hasBooks={deviceBooks.length > 0} searching={!!query.trim() || hasFilters} loading={deviceBooksLoading} error={deviceBooksError} selection={deviceSelection} setSelection={setDeviceSelection} onClearSearch={() => { setQuery(''); setAuthorFilter(''); setGenreFilter(''); setLanguageFilter('') }} onRefresh={() => deviceRefreshRef.current()} onOpen={openDeviceDetails} menu={activeMenu} onMenu={(key, button) => toggleMenu(key, button)} onMenuClose={() => setActiveMenu(null)} onPreview={previewDeviceBook} onRemove={path => { setActiveMenu(null); confirmRemoveFromDevice([path]) }} isKindle={device.profileID === 'kindle'} onMoveShelf={moveKindleBooks}/> : <DeviceDisconnected ejecting={ejectingDevice?.name ?? ''} onConnect={() => void addDevice()}/> : books.length ? page === 'recent' ? <div className="recent-timeline">
+          {isDevice ? device ? <DeviceList deviceBooks={visibleDeviceBooks} deviceName={device.name} layout={layout} hasBooks={deviceBooks.length > 0} searching={!!query.trim() || hasFilters} loading={deviceBooksLoading} error={deviceBooksError} selection={deviceSelection} setSelection={setDeviceSelection} onClearSearch={() => { setQuery(''); setAuthorFilter(''); setGenreFilter(''); setLanguageFilter('') }} onRefresh={() => deviceRefreshRef.current()} onOpen={openDeviceDetails} menu={activeMenu} onMenu={(key, button) => toggleMenu(key, button)} onMenuClose={() => setActiveMenu(null)} onPreview={previewDeviceBook} onRemove={path => { setActiveMenu(null); confirmRemoveFromDevice([path]) }} isKindle={device.profileID === 'kindle'} moving={movingPaths} onMoveShelf={(paths, shelf) => void moveKindleBooks(paths, shelf)}/> : <DeviceDisconnected ejecting={ejectingDevice?.name ?? ''} onConnect={() => void addDevice()}/> : books.length ? page === 'recent' ? <div className="recent-timeline">
             {recentGroups.map(group => <section className="recent-day" key={group.label}><h2 className="recent-day-heading">{group.label}</h2>
               {group.batches.map(batch => { const time = formatAddedTime(batch.timestamp); return <section className="recent-batch" key={batch.id}>
                 <div className="recent-batch-heading"><time dateTime={time?.dateTime} title={time?.title}>{time?.time}</time><span>{batch.books.length < batch.totalBooks ? `${batch.books.length} of ${batch.totalBooks} books shown` : `${batch.totalBooks} ${batch.totalBooks === 1 ? 'book' : 'books'} added`}</span></div>
@@ -1290,19 +1312,20 @@ function DeviceDisconnected({ ejecting, onConnect }: { ejecting: string; onConne
   return <div className="empty-device"><div className="empty-art">{ejecting ? <LoaderCircle className="spinning" size={32}/> : <><HardDrive size={35}/><span>×</span></>}</div><h2>{ejecting ? `Ejecting ${ejecting}…` : 'No reader connected'}</h2><p>{ejecting ? 'Wait while the device disconnects safely.' : 'Connect a reader to browse or manage its books.'}</p>{!ejecting && <button className="toolbar-button" onClick={onConnect}><Plus size={16}/> Add device</button>}</div>
 }
 
-function DeviceList({ deviceBooks, deviceName, layout, hasBooks, searching, loading, error, selection, setSelection, onClearSearch, onRefresh, onOpen, menu, onMenu, onMenuClose, onPreview, onRemove, isKindle, onMoveShelf }: { deviceBooks: DeviceBook[]; deviceName: string; layout: 'grid' | 'list'; hasBooks: boolean; searching: boolean; loading: boolean; error: string; selection: string[]; setSelection: React.Dispatch<React.SetStateAction<string[]>>; onClearSearch: () => void; onRefresh: () => void; onOpen: (book: DeviceBook) => void; menu: MenuAnchor | null; onMenu: (key: string, button: HTMLButtonElement) => void; onMenuClose: () => void; onPreview: (bookID: string) => void; onRemove: (path: string) => void; isKindle: boolean; onMoveShelf: (paths: string[], shelf: KindleShelf) => void }) {
+function DeviceList({ deviceBooks, deviceName, layout, hasBooks, searching, loading, error, selection, setSelection, onClearSearch, onRefresh, onOpen, menu, onMenu, onMenuClose, onPreview, onRemove, isKindle, moving, onMoveShelf }: { deviceBooks: DeviceBook[]; deviceName: string; layout: 'grid' | 'list'; hasBooks: boolean; searching: boolean; loading: boolean; error: string; selection: string[]; setSelection: React.Dispatch<React.SetStateAction<string[]>>; onClearSearch: () => void; onRefresh: () => void; onOpen: (book: DeviceBook) => void; menu: MenuAnchor | null; onMenu: (key: string, button: HTMLButtonElement) => void; onMenuClose: () => void; onPreview: (bookID: string) => void; onRemove: (path: string) => void; isKindle: boolean; moving: string[]; onMoveShelf: (paths: string[], shelf: KindleShelf) => void }) {
   if (!deviceBooks.length && loading) return <div className="empty-device" role="status" aria-live="polite"><div className="empty-art"><LoaderCircle className="spinning" size={32}/></div><h2>Reading {deviceName} contents…</h2><p>Looking for books on the connected device.</p></div>
   if (!deviceBooks.length && !hasBooks && error) return <div className="empty-device"><div className="empty-art"><AlertCircle size={32}/></div><h2>Couldn’t read {deviceName}</h2><p>{error}</p><button className="toolbar-button" onClick={onRefresh}><RefreshCw size={16}/> Try again</button></div>
-  return <>{error && <InlineBanner className="device-load-error" action={<button className="quiet-button" onClick={onRefresh}>Try again</button>}>Couldn’t refresh {deviceName}. Showing the last loaded books.</InlineBanner>}{!deviceBooks.length ? <div className="empty-device"><div className="empty-art"><HardDrive size={35}/><span>· · ·</span></div><h2>{searching && hasBooks ? `No ${deviceName} books match these filters` : `No books found on ${deviceName}`}</h2><p>{searching && hasBooks ? 'Try another search or clear your filters.' : 'Books in its configured book folders will appear here.'}</p>{searching && hasBooks ? <button className="quiet-button" onClick={onClearSearch}>Clear filters</button> : <button className="toolbar-button" onClick={onRefresh}><RefreshCw size={16}/> Refresh device</button>}</div> : layout === 'grid' ? <div className="book-collection device-collection">{deviceBooks.map(book => <DeviceTile key={book.path} book={book} selected={selection.includes(book.path)} menu={menu?.key === `device:${book.path}` ? menu : null} onMenu={button => onMenu(`device:${book.path}`, button)} onMenuClose={onMenuClose} onPreview={() => onPreview(book.bookID)} onRemove={() => onRemove(book.path)} shelfItems={isKindle ? kindleShelfItems(book, onMoveShelf) : []} onToggle={() => setSelection(s => s.includes(book.path) ? s.filter(p => p !== book.path) : [...s, book.path])} onOpen={() => onOpen(book)}/>)}</div> : <div className="device-list" role="list">
+  return <>{error && <InlineBanner className="device-load-error" action={<button className="quiet-button" onClick={onRefresh}>Try again</button>}>Couldn’t refresh {deviceName}. Showing the last loaded books.</InlineBanner>}{!deviceBooks.length ? <div className="empty-device"><div className="empty-art"><HardDrive size={35}/><span>· · ·</span></div><h2>{searching && hasBooks ? `No ${deviceName} books match these filters` : `No books found on ${deviceName}`}</h2><p>{searching && hasBooks ? 'Try another search or clear your filters.' : 'Books in its configured book folders will appear here.'}</p>{searching && hasBooks ? <button className="quiet-button" onClick={onClearSearch}>Clear filters</button> : <button className="toolbar-button" onClick={onRefresh}><RefreshCw size={16}/> Refresh device</button>}</div> : layout === 'grid' ? <div className="book-collection device-collection">{deviceBooks.map(book => <DeviceTile key={book.path} book={book} selected={selection.includes(book.path)} menu={menu?.key === `device:${book.path}` ? menu : null} onMenu={button => onMenu(`device:${book.path}`, button)} onMenuClose={onMenuClose} onPreview={() => onPreview(book.bookID)} onRemove={() => onRemove(book.path)} shelfItems={isKindle ? kindleShelfItems(book, onMoveShelf, moving.length > 0) : []} onToggle={() => setSelection(s => s.includes(book.path) ? s.filter(p => p !== book.path) : [...s, book.path])} onOpen={() => onOpen(book)}/>)}</div> : <div className="device-list" role="list">
     {deviceBooks.map(book => <div role="listitem" className={`device-book ${selection.includes(book.path) ? 'row-selected' : ''}`} key={book.path}>
       <button className={`device-check ${selection.includes(book.path) ? 'checked' : ''}`} onClick={() => setSelection(s => s.includes(book.path) ? s.filter(p => p !== book.path) : [...s, book.path])} aria-label={`Select ${book.title || fileTitle(book.name)}`} aria-pressed={selection.includes(book.path)}>{selection.includes(book.path) && <Check size={13}/>}</button>
-      <button className="device-book-cover" onClick={() => onOpen(book)} tabIndex={-1} aria-hidden="true"><img src={book.coverURL ? bridge.previewCover(book.coverURL) : missingCover} alt="" loading="lazy" onError={e => { e.currentTarget.src = missingCover }}/></button><div className="device-book-copy"><button onClick={() => onOpen(book)} title={book.title || fileTitle(book.name)}><span className="device-book-title">{book.title || fileTitle(book.name)}</span></button><span>{[book.authors?.join(', '), extensionFromPath(book.name || book.path), fmtBytes(book.size)].filter(Boolean).join(' · ')}</span></div><DeviceBookStatus book={book} isKindle={isKindle}/><div className="book-menu-anchor" data-book-menu><button className="tile-more" aria-label={`Actions for ${book.title || fileTitle(book.name)}`} aria-haspopup="menu" aria-expanded={menu?.key === `device:${book.path}`} onClick={e => { e.stopPropagation(); onMenu(`device:${book.path}`, e.currentTarget) }}><MoreHorizontal size={18}/></button></div>
-      {menu?.key === `device:${book.path}` && <ContextMenu anchor={menu} onClose={onMenuClose} items={[{ label: 'View details', icon: <BookOpen/>, onSelect: () => onOpen(book) }, { label: 'Read', icon: <BookOpen/>, onSelect: () => onPreview(book.bookID), disabled: !book.bookID || !book.canRead }, ...(isKindle ? kindleShelfItems(book, onMoveShelf) : []), { label: 'Remove from device', icon: <Trash2/>, onSelect: () => onRemove(book.path), danger: true }]}/>}
+      <button className="device-book-cover" onClick={() => onOpen(book)} tabIndex={-1} aria-hidden="true"><img src={book.coverURL ? bridge.previewCover(book.coverURL) : missingCover} alt="" loading="lazy" onError={e => { e.currentTarget.src = missingCover }}/></button><div className="device-book-copy"><button onClick={() => onOpen(book)} title={book.title || fileTitle(book.name)}><span className="device-book-title">{book.title || fileTitle(book.name)}</span></button><span>{[book.authors?.join(', '), extensionFromPath(book.name || book.path), fmtBytes(book.size)].filter(Boolean).join(' · ')}</span></div><DeviceBookStatus book={book} isKindle={isKindle} moving={moving.includes(book.path)}/><div className="book-menu-anchor" data-book-menu><button className="tile-more" aria-label={`Actions for ${book.title || fileTitle(book.name)}`} aria-haspopup="menu" aria-expanded={menu?.key === `device:${book.path}`} onClick={e => { e.stopPropagation(); onMenu(`device:${book.path}`, e.currentTarget) }}><MoreHorizontal size={18}/></button></div>
+      {menu?.key === `device:${book.path}` && <ContextMenu anchor={menu} onClose={onMenuClose} items={[{ label: 'View details', icon: <BookOpen/>, onSelect: () => onOpen(book) }, { label: 'Read', icon: <BookOpen/>, onSelect: () => onPreview(book.bookID), disabled: !book.bookID || !book.canRead }, ...(isKindle ? kindleShelfItems(book, onMoveShelf, moving.length > 0) : []), { label: 'Remove from device', icon: <Trash2/>, onSelect: () => onRemove(book.path), danger: true }]}/>}
     </div>)}
   </div>}</>
 }
 
-function DeviceBookStatus({ book, isKindle }: { book: DeviceBook; isKindle: boolean }) {
+function DeviceBookStatus({ book, isKindle, moving }: { book: DeviceBook; isKindle: boolean; moving: boolean }) {
+  if (moving) return <span className="device-book-status is-moving" role="status" title="Attune is rewriting this book on the Kindle"><LoaderCircle size={13} className="spinning"/>Moving…</span>
   const shelf = isKindle ? book.kindleShelf : undefined
   const label = shelf === 'books' ? 'In Books' : shelf === 'documents' ? 'In Documents' : 'On device'
   const hint = (shelf === 'books' ? 'Listed under Books on the Kindle' : shelf === 'documents' ? 'Listed under Documents on the Kindle' : 'Stored on the device') + (shelf && book.protected ? ' · DRM-protected, so it can’t be moved' : '')
@@ -1316,11 +1339,11 @@ function fileTitle(name: string) { return name.replace(/\.(mobi|azw|azw3|prc|epu
 // DRM-protected files (store books, Send to Kindle documents) can't be rewritten.
 function canChangeKindleShelf(book: DeviceBook) { return !book.protected && /\.(azw3|mobi)$/i.test(book.name) }
 // A known shelf offers the other one; MTP listings don't know it, so offer both.
-function kindleShelfItems(book: DeviceBook, onMove: (paths: string[], shelf: KindleShelf) => void): MenuItem[] {
+function kindleShelfItems(book: DeviceBook, onMove: (paths: string[], shelf: KindleShelf) => void, moving: boolean): MenuItem[] {
   if (!canChangeKindleShelf(book)) return []
   const items: MenuItem[] = []
-  if (book.kindleShelf !== 'books') items.push({ label: 'Move to Books', icon: <LibrarySquare/>, onSelect: () => onMove([book.path], 'books') })
-  if (book.kindleShelf !== 'documents') items.push({ label: 'Move to Documents', icon: <FileText/>, onSelect: () => onMove([book.path], 'documents') })
+  if (book.kindleShelf !== 'books') items.push({ label: 'Move to Books', icon: <LibrarySquare/>, onSelect: () => onMove([book.path], 'books'), disabled: moving })
+  if (book.kindleShelf !== 'documents') items.push({ label: 'Move to Documents', icon: <FileText/>, onSelect: () => onMove([book.path], 'documents'), disabled: moving })
   return items
 }
 
