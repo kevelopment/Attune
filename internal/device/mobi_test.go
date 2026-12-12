@@ -26,6 +26,9 @@ func TestParseMOBIMetadataAndCover(t *testing.T) {
 	if got.title != "Edited title" || len(got.authors) != 2 || got.authors[0] != "Author One" || got.authors[1] != "Author Two" {
 		t.Fatalf("unexpected title/authors: %+v", got)
 	}
+	if got.kindleShelf != "documents" {
+		t.Fatalf("untyped MOBI should be on the Documents shelf, got %q", got.kindleShelf)
+	}
 	if got.language != "en-US" || len(got.subjects) != 1 || got.subjects[0] != "Fantasy" {
 		t.Fatalf("unexpected language/subjects: %+v", got)
 	}
@@ -102,13 +105,56 @@ func TestDeviceFileTimesUseFilesystemMetadata(t *testing.T) {
 	}
 }
 
-func testMOBI(t *testing.T, cover []byte) []byte {
+func TestParseMOBIMetadataReadsEBOKAsBooksShelf(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.azw3")
+	if err := os.WriteFile(path, testMOBIWith(t, testJPEG(t), 501, []byte("EBOK")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseMOBIMetadata(path, "fallback")
+	if err != nil || got.kindleShelf != "books" {
+		t.Fatalf("EBOK shelf = %q, %v", got.kindleShelf, err)
+	}
+}
+
+func TestParseMOBIMetadataMarksEncryptedFilesProtected(t *testing.T) {
+	data := testMOBI(t, testJPEG(t))
+	path := filepath.Join(t.TempDir(), "plain.mobi")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := parseMOBIMetadata(path, ""); err != nil || got.protected {
+		t.Fatalf("plain MOBI protected = %v, %v", got.protected, err)
+	}
+	// Record zero starts after the 78-byte PDB header and two 8-byte entries;
+	// PalmDOC encryption is at bytes 12-13 of record zero.
+	binary.BigEndian.PutUint16(data[78+2*8+12:], 2)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := parseMOBIMetadata(path, ""); err != nil || !got.protected {
+		t.Fatalf("encrypted MOBI protected = %v, %v", got.protected, err)
+	}
+	if err := os.WriteFile(path, testMOBIWith(t, testJPEG(t), 208, []byte("watermark")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := parseMOBIMetadata(path, ""); err != nil || !got.protected {
+		t.Fatalf("watermarked MOBI protected = %v, %v", got.protected, err)
+	}
+}
+
+func testMOBI(t *testing.T, cover []byte) []byte { return testMOBIWith(t, cover, 0, nil) }
+
+// testMOBIWith adds one extra EXTH record when extraType is non-zero.
+func testMOBIWith(t *testing.T, cover []byte, extraType uint32, extraData []byte) []byte {
 	t.Helper()
 	type record struct {
 		typ  uint32
 		data []byte
 	}
 	records := []record{{100, []byte("Author One")}, {100, []byte("Author Two")}, {101, []byte("Example Press")}, {103, []byte(`<p>An <b>example</b> description. &amp; more.</p><script>ignored()</script>`)}, {104, []byte("9780000000002")}, {105, []byte("Fantasy")}, {106, []byte("2024-03-10")}, {113, []byte("B012345678")}, {201, []byte{0, 0, 0, 0}}, {503, []byte("Edited title")}, {524, []byte("en-US")}}
+	if extraType != 0 {
+		records = append(records, record{extraType, extraData})
+	}
 	var exth bytes.Buffer
 	exth.WriteString("EXTH")
 	_ = binary.Write(&exth, binary.BigEndian, uint32(0))

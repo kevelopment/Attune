@@ -18,6 +18,8 @@ import (
 	"time"
 
 	xhtml "golang.org/x/net/html"
+
+	"attune/internal/model"
 )
 
 const (
@@ -44,6 +46,8 @@ type deviceMetadata struct {
 	published   string
 	identifiers map[string]string
 	description string
+	kindleShelf string
+	protected   bool
 }
 
 func (m *Manager) readMetadata(volumeID, rel, path string, st os.FileInfo) deviceMetadata {
@@ -164,6 +168,8 @@ func parseMOBIMetadata(path, fallbackTitle string) (deviceMetadata, error) {
 		return meta, fmt.Errorf("Palm database has no MOBI header")
 	}
 	mobi := recordZero[16:]
+	// PalmDOC encryption type: 0 none, 1 old Mobipocket, 2 Mobipocket DRM.
+	meta.protected = binary.BigEndian.Uint16(recordZero[12:14]) != 0
 	headerLen := int(binary.BigEndian.Uint32(mobi[4:8]))
 	if headerLen < 24 || headerLen > len(mobi) {
 		return meta, fmt.Errorf("invalid MOBI header length")
@@ -190,6 +196,15 @@ func parseMOBIMetadata(path, fallbackTitle string) (deviceMetadata, error) {
 		if err != nil {
 			return meta, err
 		}
+	}
+	// Amazon watermarks (EXTH 208) mark delivered files Kindling won't rewrite.
+	if len(exth[208]) > 0 {
+		meta.protected = true
+	}
+	// Kindle shelves untyped and PDOC files under Documents, EBOK under Books.
+	meta.kindleShelf = model.KindleShelfDocuments
+	if values := exth[501]; len(values) > 0 && strings.EqualFold(strings.TrimSpace(string(values[0])), "EBOK") {
+		meta.kindleShelf = model.KindleShelfBooks
 	}
 	if values := exth[503]; len(values) > 0 {
 		if title := decodeMOBIText(values[0], codePage); title != "" {

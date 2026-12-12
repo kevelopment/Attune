@@ -8,7 +8,7 @@ status=0
 node scripts/dev-process.mjs status "$GOBIN/wails3" || status=$?
 case "$status" in 0) exit 0 ;; 1) ;; *) exit "$status" ;; esac
 if [ ! -x "$GOBIN/wails3" ]; then
-  go install -tags gtk3 github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
+  go install -tags gtk3 github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
 fi
 if [ ! -x "$EBOOK_LIBRARY_CONVERTER" ]; then ./scripts/fetch-kindling.sh; fi
 (cd frontend && npm ci)

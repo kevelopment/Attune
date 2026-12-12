@@ -13,7 +13,7 @@ $env:CGO_ENABLED = "1"
 $helper = Join-Path $root "third_party/kindling/windows-amd64/kindling-cli.exe"
 if (!(Test-Path $helper)) { throw "Missing pinned helper: $helper" }
 if (!(Test-Path (Join-Path $env:GOBIN "wails3.exe"))) {
-  go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
+  go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
   if ($LASTEXITCODE -ne 0) { throw "Could not install Wails v3 CLI: $LASTEXITCODE" }
 }
 $configPath = Join-Path $root "build/config.yml"

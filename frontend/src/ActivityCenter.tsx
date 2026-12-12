@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { KeyboardEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { AlertCircle, Check, Clock3, LoaderCircle, X } from 'lucide-react'
 import './ActivityCenter.css'
 
 export type ActivityEntry = {
   id: string
-  kind: 'import' | 'transfer' | 'eject' | 'update'
+  kind: 'import' | 'transfer' | 'move' | 'eject' | 'update'
   status: 'running' | 'success' | 'error' | 'cancelled'
   title: string
   detail: string
@@ -77,6 +78,9 @@ export default function ActivityCenter({ entries, onCancelTransfer }: ActivityCe
   const runningCount = entries.filter((entry) => entry.status === 'running').length
   const activeEntry = entries.find((entry) => entry.status === 'running')
   const latestEntry = entries[0]
+  const [tip, setTip] = useState<{ top: number; left: number } | null>(null)
+  const tipTimer = useRef<number | undefined>(undefined)
+  const tipEntry = activeEntry ?? latestEntry
 
   const placePopup = useCallback(() => {
     const rect = triggerRef.current?.getBoundingClientRect()
@@ -87,6 +91,22 @@ export default function ActivityCenter({ entries, onCancelTransfer }: ActivityCe
     const maxHeight = Math.max(0, Math.min(480, window.innerHeight - top - 8))
     setPosition({ top, left, maxHeight })
   }, [])
+
+  const hideTip = useCallback(() => {
+    window.clearTimeout(tipTimer.current)
+    setTip(null)
+  }, [])
+  // Hover waits briefly so the tip doesn't flash while the pointer passes by.
+  const showTip = useCallback((delay: number) => {
+    window.clearTimeout(tipTimer.current)
+    tipTimer.current = window.setTimeout(() => {
+      const rect = triggerRef.current?.getBoundingClientRect()
+      if (!rect) return
+      const width = Math.min(280, window.innerWidth - 16)
+      setTip({ top: rect.bottom + 8, left: Math.max(8, Math.min(rect.left + rect.width / 2 - width / 2, window.innerWidth - width - 8)) })
+    }, delay)
+  }, [])
+  useEffect(() => () => window.clearTimeout(tipTimer.current), [])
 
   const close = useCallback((returnFocus = false) => {
     setOpen(false)
@@ -113,6 +133,7 @@ export default function ActivityCenter({ entries, onCancelTransfer }: ActivityCe
   }, [open, close, placePopup])
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && tip) hideTip()
     if (event.key === 'Escape' && open) {
       event.preventDefault()
       event.stopPropagation()
@@ -129,13 +150,28 @@ export default function ActivityCenter({ entries, onCancelTransfer }: ActivityCe
         aria-label={runningCount ? `Activity, ${runningCount} in progress${latestEntry ? `, latest ${statusText(latestEntry.status)}` : ''}` : latestEntry ? `Activity history, latest ${statusText(latestEntry.status)}` : 'Activity history, no items yet'}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={runningCount ? `${runningCount} active ${runningCount === 1 ? 'task' : 'tasks'}; latest ${latestEntry ? statusText(latestEntry.status).toLowerCase() : 'in progress'} — open activity` : latestEntry ? `Latest activity ${statusText(latestEntry.status).toLowerCase()} — open activity history` : 'No activity yet — open activity history'}
-        onClick={() => setOpen((value) => !value)}
+        aria-describedby={tip && !open ? 'activity-tip' : undefined}
+        onPointerEnter={() => showTip(350)}
+        onPointerLeave={hideTip}
+        onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) showTip(0) }}
+        onBlur={hideTip}
+        onClick={() => { hideTip(); setOpen((value) => !value) }}
       >
         {activeEntry ? <LoaderCircle className="activity-trigger-spinner" aria-hidden="true" /> : latestEntry ? <StatusIcon entry={latestEntry} /> : <Clock3 aria-hidden="true" />}
         {runningCount > 0 && <span className="activity-trigger-count" aria-hidden="true">{runningCount}</span>}
       </button>
-      {open && (
+      {tip && !open && createPortal(
+        <div className="activity-tip" id="activity-tip" role="tooltip" style={tip}>
+          {tipEntry ? <>
+            <div className="activity-tip-heading"><span className="activity-item-icon"><StatusIcon entry={tipEntry} /></span><strong>{runningCount > 1 ? `${runningCount} tasks in progress` : tipEntry.title}</strong></div>
+            <span className="activity-tip-meta">{runningCount > 1 ? `Latest: ${tipEntry.title}` : `${statusText(tipEntry.status)} · ${formatTimestamp(tipEntry.timestamp)}`}</span>
+            {tipEntry.detail && <p>{tipEntry.detail}</p>}
+          </> : <strong>No activity yet</strong>}
+          <small>Click for all activity this session</small>
+        </div>,
+        document.body,
+      )}
+      {open && createPortal(
         <div
           className="activity-popover"
           ref={popupRef}
@@ -183,7 +219,8 @@ export default function ActivityCenter({ entries, onCancelTransfer }: ActivityCe
               })}
             </div>
           )}
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   )

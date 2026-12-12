@@ -22,3 +22,4 @@ export const TransferProgress = "transfer:progress";
  * Name of the custom event "update:state".
  */
 export const UpdateState = "update:state";
+

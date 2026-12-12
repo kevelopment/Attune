@@ -341,6 +341,7 @@ export class Device {
     "transferFormats"?: string[];
     "allowEPUBToMOBI"?: boolean;
     "requiresExplicitSelection"?: boolean;
+    "fixedTransferSettings"?: boolean;
 
     /** Creates a new Device instance. */
     constructor($$source: Partial<Device> = {}) {
@@ -402,6 +403,17 @@ export class DeviceBook {
     "titleSort"?: string;
     "modifiedAt"?: string;
     "addedAt"?: string;
+
+    /**
+     * KindleShelf is "books" or "documents" when read from the file's EXTH 501
+     * type; empty when unknown (e.g. MTP listings do not read file headers).
+     */
+    "kindleShelf"?: string;
+
+    /**
+     * Protected marks DRM-encrypted files, which cannot be rewritten.
+     */
+    "protected"?: boolean;
 
     /** Creates a new DeviceBook instance. */
     constructor($$source: Partial<DeviceBook> = {}) {
